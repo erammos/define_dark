@@ -1,0 +1,22 @@
+# A pragmatic rustfmt.toml for a typical project.
+
+# Set the maximum width of a line before the formatter tries to break it.
+# The default is 100.
+max_width = 100
+
+# Use spaces instead of tabs. The default and standard for Rust.
+use_tabs = false
+
+# How to handle 'use' statements. 'Crate' merges all imports from the
+# same crate into a single 'use' line, which is very clean.
+# Options: "Crate", "Module", "Item"
+imports_granularity = "Crate"
+
+# How to group 'use' statements. This is a great default that puts
+# std, then external crates, then your local project crates.
+# Options: "Preserve", "StdExternalCrate"
+group_imports = "StdExternalCrate"
+
+# If true, format string literals and comments.
+format_strings = true
+wrap_comments = true
