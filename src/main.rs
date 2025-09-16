@@ -1,5 +1,5 @@
 use core::ffi;
-use std::{ffi::c_char, io::Cursor};
+use std::{ffi::c_char, io::Cursor, mem::offset_of};
 
 use ash::{
     Device, Entry, Instance,
@@ -8,6 +8,7 @@ use ash::{
     vk,
 };
 use glam::Mat4;
+use image::GenericImageView;
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -21,6 +22,8 @@ use winit::{
 #[derive(Debug, Clone, Copy)]
 struct Vertex {
     pos: [f32; 2],
+    color: [f32; 3],
+    texCoord: [f32; 2],
 }
 impl Vertex {
     fn get_binding_description() -> vk::VertexInputBindingDescription {
@@ -30,13 +33,23 @@ impl Vertex {
             .input_rate(vk::VertexInputRate::VERTEX) // Move to the next data entry for each vertex
     }
 
-    fn get_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 1] {
+    fn get_attribute_descriptions() -> [vk::VertexInputAttributeDescription; 3] {
         [
             vk::VertexInputAttributeDescription::default()
                 .binding(0) // The binding this attribute comes from
                 .location(0) // `layout(location = 0)` in the shader
                 .format(vk::Format::R32G32_SFLOAT) // The format is two 32-bit floats
-                .offset(0), // The offset of this attribute within the struct
+                .offset(offset_of!(Vertex, pos) as u32), // The offset of this attribute within the struct
+            vk::VertexInputAttributeDescription::default()
+                .binding(0) // The binding this attribute comes from
+                .location(1) // `layout(location = 0)` in the shader
+                .format(vk::Format::R32G32B32_SFLOAT) // The format is two 32-bit floats
+                .offset(offset_of!(Vertex, color) as u32), // The offset of this attribute within the struct
+            vk::VertexInputAttributeDescription::default()
+                .binding(0) // The binding this attribute comes from
+                .location(2) // `layout(location = 0)` in the shader
+                .format(vk::Format::R32G32_SFLOAT) // The format is two 32-bit floats
+                .offset(offset_of!(Vertex, texCoord) as u32), // The offset of this attribute within the struct
         ]
     }
 }
@@ -77,6 +90,8 @@ struct RendererState {
     descriptor_set: vk::DescriptorSet,
     start_time: std::time::Instant,
     uniform_buffer_memory: vk::DeviceMemory,
+    index_buffer: vk::Buffer,
+    index_buffer_memory: vk::DeviceMemory,
 }
 fn find_memory_type(
     type_filter: u32,
@@ -90,8 +105,175 @@ fn find_memory_type(
     }
     None
 }
+fn begin_single_time_commands(device: &Device, command_pool: vk::CommandPool) -> vk::CommandBuffer {
+    let alloc_info = vk::CommandBufferAllocateInfo::default()
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_pool(command_pool)
+        .command_buffer_count(1);
+    let command_buffer = unsafe { device.allocate_command_buffers(&alloc_info).unwrap()[0] };
 
+    let begin_info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    unsafe {
+        device
+            .begin_command_buffer(command_buffer, &begin_info)
+            .unwrap()
+    };
+    command_buffer
+}
+
+fn end_single_time_commands(
+    device: &Device,
+    command_pool: vk::CommandPool,
+    queue: vk::Queue,
+    command_buffer: vk::CommandBuffer,
+) {
+    unsafe {
+        device.end_command_buffer(command_buffer).unwrap();
+        let cb = [command_buffer];
+        let submit_info = vk::SubmitInfo::default().command_buffers(&cb);
+        device
+            .queue_submit(queue, &[submit_info], vk::Fence::null())
+            .unwrap();
+        device.queue_wait_idle(queue).unwrap();
+        device.free_command_buffers(command_pool, &[command_buffer]);
+    }
+}
+
+// Helper for transitioning image layouts
+fn transition_image_layout(
+    device: &Device,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+) {
+    let (src_access_mask, dst_access_mask, src_stage_mask, dst_stage_mask) =
+        match (old_layout, new_layout) {
+            (vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL) => (
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            ),
+            (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) => (
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            ),
+            _ => panic!("Unsupported layout transition!"),
+        };
+
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(0)
+                .level_count(1)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .src_access_mask(src_access_mask)
+        .dst_access_mask(dst_access_mask);
+
+    unsafe {
+        device.cmd_pipeline_barrier(
+            command_buffer,
+            src_stage_mask,
+            dst_stage_mask,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
+// Helper for copying buffer to image
+fn copy_buffer_to_image(
+    device: &Device,
+    command_buffer: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+) {
+    let region = vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .buffer_row_length(0)
+        .buffer_image_height(0)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(0)
+                .base_array_layer(0)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+
+    unsafe {
+        device.cmd_copy_buffer_to_image(
+            command_buffer,
+            buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+    }
+}
 impl RendererState {
+    fn create_buffer<T: Copy>(
+        device: &Device,
+        mem_properties: vk::PhysicalDeviceMemoryProperties,
+        data: &[T],
+        usage: vk::BufferUsageFlags,
+    ) -> (vk::Buffer, vk::DeviceMemory) {
+        unsafe {
+            let buffer_size = (std::mem::size_of::<T>() * data.len()) as u64;
+
+            let buffer_info = vk::BufferCreateInfo::default()
+                .size(buffer_size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = device.create_buffer(&buffer_info, None).unwrap();
+
+            let mem_requirements = device.get_buffer_memory_requirements(buffer);
+            let memory_type_index = find_memory_type(
+                mem_requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                mem_properties,
+            )
+            .expect("Failed to find suitable memory type.");
+
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_requirements.size)
+                .memory_type_index(memory_type_index);
+            let buffer_memory = device.allocate_memory(&alloc_info, None).unwrap();
+            device.bind_buffer_memory(buffer, buffer_memory, 0).unwrap();
+
+            // Copy the data
+            let data_ptr = device
+                .map_memory(buffer_memory, 0, buffer_size, vk::MemoryMapFlags::empty())
+                .unwrap();
+            let mut align =
+                ash::util::Align::new(data_ptr, std::mem::align_of::<T>() as u64, buffer_size);
+            align.copy_from_slice(data);
+            device.unmap_memory(buffer_memory);
+
+            (buffer, buffer_memory)
+        }
+    }
     fn new(event_loop: &ActiveEventLoop) -> Self {
         unsafe {
             let window_width = 800;
@@ -401,19 +583,31 @@ impl RendererState {
                 .binding(0) // Corresponds to `layout(binding = 0)` in the shader
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1) // We are binding one UBO
-                .stage_flags(vk::ShaderStageFlags::VERTEX); // It's used in the vertex shader
+                .stage_flags(vk::ShaderStageFlags::VERTEX);
 
-            let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
-                .bindings(std::slice::from_ref(&ubo_layout_binding));
+            let sampler_layout_binding = vk::DescriptorSetLayoutBinding::default()
+                .binding(1) // New binding for the texture
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+
+            let bindings = [ubo_layout_binding, sampler_layout_binding];
+            let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
 
             let descriptor_set_layout = device
                 .create_descriptor_set_layout(&layout_info, None)
                 .unwrap();
 
-            let pool_sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 1,
-            }];
+            let pool_sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    descriptor_count: 1,
+                },
+            ];
 
             let pool_info = vk::DescriptorPoolCreateInfo::default()
                 .pool_sizes(&pool_sizes)
@@ -424,86 +618,188 @@ impl RendererState {
                 .descriptor_pool(descriptor_pool)
                 .set_layouts(std::slice::from_ref(&descriptor_set_layout));
             let descriptor_set = device.allocate_descriptor_sets(&alloc_info).unwrap()[0];
+
             let vertices = [
-                Vertex { pos: [0.0, -0.5] },
-                Vertex { pos: [0.5, 0.5] },
-                Vertex { pos: [-0.5, 0.5] },
+                Vertex {
+                    pos: [-0.5, -0.5],
+                    color: [1.0, 0.0, 1.0],
+                    texCoord: [0.0, 0.0],
+                }, // Bottom-left
+                Vertex {
+                    pos: [0.5, -0.5], // Bottom-right
+                    color: [1.0, 1.0, 1.0],
+                    texCoord: [1.0, 0.0],
+                },
+                Vertex {
+                    pos: [0.5, 0.5], // Top-right
+                    color: [1.0, 1.0, 1.0],
+                    texCoord: [1.0, 1.0],
+                },
+                Vertex {
+                    pos: [-0.5, 0.5], // Top-left
+                    color: [1.0, 1.0, 1.0],
+                    texCoord: [0.0, 1.0],
+                },
             ];
+            let indices: [u32; 6] = [0, 1, 2, 2, 3, 0];
 
-            let buffer_info = vk::BufferCreateInfo::default()
-                .size((std::mem::size_of::<Vertex>() * vertices.len()) as u64)
-                .usage(vk::BufferUsageFlags::VERTEX_BUFFER)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-
-            let vertex_buffer = device.create_buffer(&buffer_info, None).unwrap();
-
-            // --- Allocate Memory for the Buffer ---
-            let mem_requirements = device.get_buffer_memory_requirements(vertex_buffer);
             let mem_properties = instance.get_physical_device_memory_properties(pdevice);
-
-            let memory_type_index = find_memory_type(
-                mem_requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            let (vertex_buffer, vertex_buffer_memory) = RendererState::create_buffer(
+                &device,
                 mem_properties,
-            )
-            .expect("Failed to find suitable memory type.");
-
-            let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(mem_requirements.size)
-                .memory_type_index(memory_type_index);
-
-            let vertex_buffer_memory = device.allocate_memory(&alloc_info, None).unwrap();
-
-            // Bind the memory to the buffer
-            device
-                .bind_buffer_memory(vertex_buffer, vertex_buffer_memory, 0)
-                .unwrap();
-
-            let ubo_size = std::mem::size_of::<UniformBufferObject>() as u64;
-
-            let buffer_info = vk::BufferCreateInfo::default()
-                .size(ubo_size)
-                .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
-
-            let uniform_buffer = device.create_buffer(&buffer_info, None).unwrap();
-
-            let mem_requirements = device.get_buffer_memory_requirements(uniform_buffer);
-            // mem_properties is already fetched from the vertex buffer creation
-            let memory_type_index = find_memory_type(
-                mem_requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                mem_properties,
-            )
-            .expect("Failed to find suitable memory type for UBO.");
-
-            let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(mem_requirements.size)
-                .memory_type_index(memory_type_index);
-
-            let uniform_buffer_memory = device.allocate_memory(&alloc_info, None).unwrap();
-
-            device
-                .bind_buffer_memory(uniform_buffer, uniform_buffer_memory, 0)
-                .unwrap();
-
-            let data_ptr = device
-                .map_memory(
-                    vertex_buffer_memory,
-                    0,
-                    buffer_info.size,
-                    vk::MemoryMapFlags::empty(),
-                )
-                .unwrap();
-
-            // This is the standard library equivalent of memcpy
-            std::ptr::copy_nonoverlapping(
-                vertices.as_ptr(),       // Source pointer
-                data_ptr as *mut Vertex, // Destination pointer (cast to the correct type)
-                vertices.len(),          // The number of `Vertex` items to copy
+                &vertices,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
             );
 
-            device.unmap_memory(vertex_buffer_memory);
+            let (index_buffer, index_buffer_memory) = RendererState::create_buffer(
+                &device,
+                mem_properties,
+                &indices,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            );
+            let ubo = UniformBufferObject {
+                mvp: Mat4::IDENTITY,
+            };
+
+            // Use our helper to create the buffer
+            let (uniform_buffer, uniform_buffer_memory) = RendererState::create_buffer(
+                &device,
+                mem_properties,
+                &[ubo], // We pass the initial data as a slice
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            );
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                .queue_family_index(queue_family_index);
+
+            let command_pool = device.create_command_pool(&pool_info, None).unwrap();
+
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+
+            let command_buffer = device.allocate_command_buffers(&alloc_info).unwrap()[0];
+            let image_file = image::open("sprite.png").expect("Failed to open texture file.");
+            let image_data = image_file.to_rgba8();
+            let image_dims = image_file.dimensions();
+            let image_size = (image_dims.0 * image_dims.1 * 4) as u64;
+
+            let image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .extent(vk::Extent3D {
+                    width: image_dims.0,
+                    height: image_dims.1,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .format(vk::Format::R8G8B8A8_SRGB)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .samples(vk::SampleCountFlags::TYPE_1);
+
+            let texture_image = device.create_image(&image_info, None).unwrap();
+
+            // --- Allocate Memory for the Image ---
+            let mem_requirements = device.get_image_memory_requirements(texture_image);
+            // mem_properties is already available from our buffer creation
+            let memory_type_index = find_memory_type(
+                mem_requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL, // We want the fastest memory
+                mem_properties,
+            )
+            .expect("Failed to find suitable memory type for texture image.");
+
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_requirements.size)
+                .memory_type_index(memory_type_index);
+
+            let texture_image_memory = device.allocate_memory(&alloc_info, None).unwrap();
+
+            device
+                .bind_image_memory(texture_image, texture_image_memory, 0)
+                .unwrap();
+
+            let staging_buffer_usage = vk::BufferUsageFlags::TRANSFER_SRC;
+            let (staging_buffer, staging_buffer_memory) = RendererState::create_buffer(
+                &device,
+                mem_properties,
+                &image_data.into_raw(), // Pass the raw pixel data
+                staging_buffer_usage,
+            );
+
+            // We now need to record and execute a command buffer to transition the image
+            // layout and copy the buffer data to the image.
+            let command_buffer = begin_single_time_commands(&device, command_pool);
+
+            // Transition the image layout to be ready for copying
+            transition_image_layout(
+                &device,
+                command_buffer,
+                texture_image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            );
+
+            // Copy the data
+            copy_buffer_to_image(
+                &device,
+                command_buffer,
+                staging_buffer,
+                texture_image,
+                image_dims.0,
+                image_dims.1,
+            );
+
+            // Transition the image layout to be ready for shader access
+            transition_image_layout(
+                &device,
+                command_buffer,
+                texture_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+
+            end_single_time_commands(&device, command_pool, queue, command_buffer);
+
+            // Clean up the staging buffer and its memory
+            device.destroy_buffer(staging_buffer, None);
+            device.free_memory(staging_buffer_memory, None);
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(texture_image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_SRGB)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                );
+            let texture_image_view = device.create_image_view(&view_info, None).unwrap();
+
+            // --- Create Texture Sampler ---
+            let sampler_info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR) // How to render when image is magnified
+                .min_filter(vk::Filter::LINEAR) // How to render when image is minified
+                .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                .anisotropy_enable(true)
+                .max_anisotropy(16.0) // Can query device for max value
+                .border_color(vk::BorderColor::INT_OPAQUE_BLACK)
+                .unnormalized_coordinates(false)
+                .compare_enable(false)
+                .compare_op(vk::CompareOp::ALWAYS)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .mip_lod_bias(0.0)
+                .min_lod(0.0)
+                .max_lod(0.0);
+            let texture_sampler = device.create_sampler(&sampler_info, None).unwrap();
             let layouts = [descriptor_set_layout];
             let pipeline_layout_info =
                 vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
@@ -512,13 +808,26 @@ impl RendererState {
                 .offset(0)
                 .range(std::mem::size_of::<UniformBufferObject>() as u64);
 
-            let write_set = vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set) // The set to update (our "tool belt")
-                .dst_binding(0) // The `binding = 0` we specified in the shader
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(std::slice::from_ref(&buffer_info)); // The buffer to link (our "power drill")
+            let image_info = vk::DescriptorImageInfo::default()
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image_view(texture_image_view)
+                .sampler(texture_sampler);
 
-            device.update_descriptor_sets(std::slice::from_ref(&write_set), &[]);
+            let ubo_write_set = vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(std::slice::from_ref(&buffer_info));
+
+            let sampler_write_set = vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(1) // The new binding
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(std::slice::from_ref(&image_info));
+
+            let write_sets = [ubo_write_set, sampler_write_set];
+
+            device.update_descriptor_sets(&write_sets, &[]);
             let graphics_pipeline_layout = device
                 .create_pipeline_layout(&pipeline_layout_info, None)
                 .unwrap();
@@ -562,19 +871,6 @@ impl RendererState {
                 })
                 .collect();
 
-            let pool_info = vk::CommandPoolCreateInfo::default()
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                .queue_family_index(queue_family_index);
-
-            let command_pool = device.create_command_pool(&pool_info, None).unwrap();
-
-            let alloc_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(command_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-
-            let command_buffer = device.allocate_command_buffers(&alloc_info).unwrap()[0];
-
             let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
             let render_fence = device.create_fence(&fence_info, None).unwrap();
 
@@ -611,6 +907,8 @@ impl RendererState {
                 vertex_buffer,
                 vertex_buffer_memory,
                 uniform_buffer_memory,
+                index_buffer,
+                index_buffer_memory,
                 start_time: std::time::Instant::now(),
             }
         }
@@ -619,13 +917,19 @@ impl RendererState {
         let current_time = std::time::Instant::now();
         let elapsed = current_time.duration_since(self.start_time).as_secs_f32();
 
-        let model = Mat4::from_axis_angle(glam::Vec3::Z, elapsed.to_radians() * 90.0);
-        let view = Mat4::look_at_rh(glam::vec3(2.0, 2.0, 2.0), glam::Vec3::ZERO, glam::Vec3::Y);
-        let proj = Mat4::perspective_rh_gl(
-            45.0f32.to_radians(),
-            self.surface_resolution.width as f32 / self.surface_resolution.height as f32,
-            0.1,
-            10.0,
+        let model = Mat4::IDENTITY;
+        let model = Mat4::from_scale(glam::vec3(200.0, 200.0, 1.0));
+        // For a simple 2D view, we can remove the 3D "look at" camera
+        let view = Mat4::IDENTITY;
+
+        // The key change: create an orthographic projection
+        let proj = Mat4::orthographic_rh_gl(
+            -400.0, // left
+            400.0,  // right
+            -300.0, // bottom
+            300.0,  // top
+            -1.0,   // near
+            1.0,    // far
         );
 
         let ubo = UniformBufferObject {
@@ -707,6 +1011,12 @@ impl RendererState {
             let offsets = [0];
             self.device
                 .cmd_bind_vertex_buffers(self.command_buffer, 0, &buffers_to_bind, &offsets);
+            self.device.cmd_bind_index_buffer(
+                self.command_buffer,
+                self.index_buffer,
+                0,                     // offset
+                vk::IndexType::UINT32, // The type of our indices
+            );
             self.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -715,7 +1025,15 @@ impl RendererState {
                 &[self.descriptor_set],
                 &[], // No dynamic offsets
             );
-            self.device.cmd_draw(self.command_buffer, 3, 1, 0, 0); // Draw 3 vertices
+            self.device.cmd_draw_indexed(
+                self.command_buffer,
+                6, // We have 6 indices to draw
+                1, // instance_count
+                0, // first_index
+                0, // vertex_offset
+                0, // first_instance
+            );
+            //self.device.cmd_draw(self.command_buffer, 3, 1, 0, 0); // Draw 3 vertices
             self.device.cmd_end_render_pass(self.command_buffer);
             self.device.end_command_buffer(self.command_buffer).unwrap();
 
